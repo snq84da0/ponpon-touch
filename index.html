@@ -78,6 +78,11 @@ button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
       <button data-v="off">なし</button><button data-v="on">あり</button>
     </div>
     <p class="note">ありにすると、ゆっくりした拍に合わせて動物がゆれます。音の数が増えるので、最初は「なし」で様子を見てください。</p>
+    <h2>まねっこマイク</h2>
+    <div class="seg" data-k="mic">
+      <button data-v="off">なし</button><button data-v="on">あり</button>
+    </div>
+    <p class="note">ありにすると、ときどきマイクが浮かんできます。タップすると最長3秒だけ声を拾い、動物が少し高い声でまねして返します。声は端末の中だけで使い、保存も送信もしません。「あそぶ」を押したときにマイクの許可を聞かれます。</p>
     <h2>あそぶ時間</h2>
     <div class="seg" data-k="timer">
       <button data-v="3">3分</button><button data-v="5">5分</button><button data-v="10">10分</button><button data-v="0">なし</button>
@@ -114,7 +119,7 @@ button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
 const $=s=>document.querySelector(s);
 const cv=$('#c'),cx=cv.getContext('2d');
 const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
-const S={look:'mix',vol:'mid',timer:'5',beat:'off'};
+const S={look:'mix',vol:'mid',timer:'5',beat:'off',mic:'off'};
 try{Object.assign(S,JSON.parse(localStorage.getItem('pon-settings')||'{}'))}catch(e){}
 const VOL={off:0,low:.12,mid:.22,high:.32};
 const COLORS=['#ff7a6b','#ffc93c','#4fd1a5','#5ab8ff','#b48cff','#ff8fc7','#ff9f43'];
@@ -127,7 +132,7 @@ function resize(){DPR=Math.min(2,devicePixelRatio||1);W=innerWidth;H=innerHeight
 addEventListener('resize',resize);resize();
 
 /* ---------- 音 ---------- */
-let ac=null,master=null,voices=0,calm=1;
+let ac=null,master=null,voices=0,calm=1,rec=null;
 function audioInit(){
   try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}
   if(!ac){
@@ -139,7 +144,7 @@ function audioInit(){
   if(ac.state!=='running')ac.resume().catch(()=>{});
   setVol();loadSamples();
 }
-function setVol(){if(master)master.gain.setTargetAtTime(VOL[S.vol]*calm,ac.currentTime,.3)}
+function setVol(){if(master)master.gain.setTargetAtTime(VOL[S.vol]*calm*(rec?0:1),ac.currentTime,rec?.02:.3)}
 function tone(pts,{type='sine',dur=.5,peak=.5,vib=0,vibHz=0,delay=0}={}){
   if(!ac||VOL[S.vol]===0||voices>10)return;
   const t=ac.currentTime+delay,o=ac.createOscillator(),g=ac.createGain();
@@ -206,6 +211,55 @@ function beatTick(){
 setInterval(beatTick,50);
 function beatPhase(){return beatOn&&ac?((ac.currentTime-beatStart)/SPB):-1}
 
+/* まねっこマイク: 録音は端末内のメモリだけ。再生後に捨てる */
+let micStream=null,micSrc=null,micB=null,micT=6;
+async function micInit(){
+  if(S.mic!=='on'||micStream||!ac||!navigator.mediaDevices?.getUserMedia)return;
+  try{try{if(navigator.audioSession)navigator.audioSession.type='play-and-record'}catch(e){}
+    micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    micSrc=ac.createMediaStreamSource(micStream)}
+  catch(e){micStream=null;micSrc=null;try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(_){}}
+}
+function micStop(){if(rec)endRec(true);micB=null;try{micSrc&&micSrc.disconnect()}catch(e){}micStream&&micStream.getTracks().forEach(t=>t.stop());micStream=micSrc=null}
+function startRec(x,y){
+  if(!micSrc||rec)return;
+  const sr=ac.sampleRate,proc=ac.createScriptProcessor(2048,1,1),z=ac.createGain();z.gain.value=0;
+  rec={x,y,age:0,bufs:[],len:0,voiced:false,silence:0,level:0,proc,z,sr};setVol();
+  proc.onaudioprocess=e=>{if(!rec)return;const d=e.inputBuffer.getChannelData(0),c=new Float32Array(d);
+    let q=0;for(const v of c)q+=v*v;const rms=Math.sqrt(q/c.length);rec.level=rms;rec.bufs.push(c);rec.len+=c.length;
+    if(rms>.02){rec.voiced=true;rec.silence=0}else if(rec.voiced)rec.silence+=c.length/sr;
+    if(rec.len>sr*3||(rec.voiced&&rec.silence>.8))setTimeout(()=>endRec(false),0)};
+  micSrc.connect(proc);proc.connect(z);z.connect(ac.destination);
+}
+function endRec(cancel){
+  if(!rec)return;const r=rec;rec=null;
+  try{micSrc&&micSrc.disconnect(r.proc);r.proc.disconnect();r.z.disconnect()}catch(e){}
+  r.proc.onaudioprocess=null;setVol();
+  if(cancel)return;
+  if(!r.voiced){tone([392,523.3],{dur:.35,peak:.25});const o=spawnQuiet(r.x,r.y);o.shake=o.age;return}
+  const all=new Float32Array(r.len);let off=0;for(const b of r.bufs){all.set(b,off);off+=b.length}
+  const th=.02,win=512;let a=0,z=all.length;
+  const loud=i=>{let q=0;for(let j=i;j<Math.min(all.length,i+win);j++)q+=all[j]*all[j];return Math.sqrt(q/win)>th};
+  while(a<z&&!loud(a))a+=win;while(z>a&&!loud(Math.max(0,z-win)))z-=win;
+  a=Math.max(0,a-r.sr*.05|0);z=Math.min(all.length,z+(r.sr*.1|0));
+  const seg=all.subarray(a,z);let pk=0;for(const v of seg)pk=Math.max(pk,Math.abs(v));
+  const buf=ac.createBuffer(1,seg.length,r.sr),ch=buf.getChannelData(0),gn=pk>0?.8/pk:1;
+  for(let i=0;i<seg.length;i++)ch[i]=seg[i]*gn;
+  const o=spawnQuiet(r.x,r.y),rate=1.45;
+  setTimeout(()=>{const src=ac.createBufferSource(),g=ac.createGain();src.buffer=buf;src.playbackRate.value=rate;g.gain.value=2.2;src.connect(g);g.connect(master);src.start();
+    const d=buf.duration/rate;o.talkUntil=performance.now()/1000+d;o.life=Math.max(o.life,o.age+d+1.5)},350);
+}
+function spawnQuiet(x,y){const k=pick(ANIMALS);items.push({kind:k,x,y,r:base*1.15,c:null,age:0,life:3,rot:0,vr:0,vy:-6});burst(x,y,reduce?4:10,'#ffffff');return items[items.length-1]}
+function drawMic(x,y,r,level,t){
+  cx.save();cx.translate(x,y);
+  if(level!=null){const rr=r*(1.15+Math.min(.6,level*10));cx.globalAlpha=.35;circ(0,0,rr,'#ff7a6b');cx.globalAlpha=1;
+    for(let i=0;i<3;i++){const a=t*3+i*2.1;circ(Math.cos(a)*r*1.35,Math.sin(a)*r*1.35,r*.08,'#fff8d6')}}
+  const g=cx.createRadialGradient(-r*.3,-r*.3,r*.1,0,0,r);g.addColorStop(0,'#ff9f8f');g.addColorStop(1,'#e8584a');circ(0,0,r,g);
+  cx.fillStyle='#fff';rrect(-r*.18,-r*.55,r*.36,r*.65,r*.18);cx.fill();
+  cx.beginPath();cx.arc(0,-r*.05,r*.32,.1*Math.PI,.9*Math.PI);cx.strokeStyle='#fff';cx.lineWidth=r*.08;cx.lineCap='round';cx.stroke();
+  cx.beginPath();cx.moveTo(0,r*.27);cx.lineTo(0,r*.45);cx.moveTo(-r*.18,r*.47);cx.lineTo(r*.18,r*.47);cx.stroke();
+  ell(-r*.35,-r*.42,r*.2,r*.1,'rgba(255,255,255,.5)',-.6);cx.restore()}
+
 /* ---------- 物 ---------- */
 let items=[],parts=[],trail=[],bubbles=[];
 let lastColor='';
@@ -270,7 +324,7 @@ function step(dt,t){
   if(mode==='play'){
     played+=dt;
     if(limit){const left=limit-played;const nc=left<60?Math.max(.15,left/60):1;if(Math.abs(nc-calm)>.02){calm=nc;setVol()}
-      if(left<=0){setMode('sleep');calm=0;setVol();bubbles=[];wake(false)}}
+      if(left<=0){setMode('sleep');calm=0;setVol();bubbles=[];wake(false);micStop()}}
   }
   bgH+=dt*(mode==='sleep'?0:1.5);
   const sp=mode==='sleep'?.5:1;
@@ -279,6 +333,9 @@ function step(dt,t){
   trail=trail.filter(p=>(p.age+=dt,p.age<.7));
   if(mode!=='sleep'){bubbleT-=dt;if(bubbleT<=0&&bubbles.length<3){bubbleT=rnd(3,6);const r=base*rnd(.7,.95);bubbles.push({x:rnd(r,W-r),y:H+r,r,ph:rnd(0,6)})}}
   bubbles=bubbles.filter(b=>(b.y-=dt*rnd(38,46),b.ph+=dt,b.x+=Math.sin(b.ph*1.3)*dt*25,b.y>-b.r));
+  if(mode==='play'&&micSrc&&!rec){if(!micB){micT-=dt;if(micT<=0){const r=base*.9;micB={x:rnd(r,W-r),y:H+r,r,ph:0}}}
+    else{micB.y-=dt*32;micB.ph+=dt;micB.x+=Math.sin(micB.ph*1.1)*dt*20;if(micB.y<-micB.r){micB=null;micT=rnd(8,14)}}}
+  if(rec){rec.age+=dt;const f=Math.min(1,dt*4);rec.x+=(W/2-rec.x)*f;rec.y+=(H*.45-rec.y)*f}
 }
 function ease(t){const c=1.6;return 1+(c+1)*Math.pow(t-1,3)+c*Math.pow(t-1,2)}
 function render(t){
@@ -286,6 +343,7 @@ function render(t){
   cx.fillStyle=`hsl(${bgH%360} 42% ${L}%)`;cx.fillRect(0,0,W,H);
   if(mode==='sleep')moon(t);
   bubbles.forEach(bubble);
+  if(micB&&!rec)drawMic(micB.x,micB.y,micB.r,null,t);
   for(const p of trail){cx.globalAlpha=(1-p.age/.7)*.8;circ(p.x,p.y,p.r*(1-p.age/.7*.5),p.c)}
   const bp=beatPhase(),pulse=bp>=0?Math.exp(-(bp%1)*5):0;
   for(const o of items){
@@ -294,13 +352,14 @@ function render(t){
       if(bp>=0)rot+=.18*Math.sin(bp*Math.PI);
       else{const s0=o.shake??.45;const a=o.age-s0;if(a>0&&a<1.2)rot+=.3*Math.sin(a*Math.PI*2*2.2)*(1-a/1.2)}
     }
-    k*=1+.06*pulse;
+    k*=1+.06*pulse;if(o.talkUntil&&t<o.talkUntil)k*=1+.07*Math.abs(Math.sin(t*16));
     let dy=0;if(o.hop!=null){o.hop+=1/60;if(o.hop<.45){const h=Math.sin(o.hop/.45*Math.PI);dy=-h*o.r*.45;k*=1+.08*h}else o.hop=null}
     cx.save();cx.translate(o.x,o.y+dy);cx.rotate(rot);cx.scale(k,k);
     cx.globalAlpha=Math.min(1,(o.life-o.age)/.6)*(mode==='sleep'?.5:1);
     ANIMALS.includes(o.kind)?drawAnimal(o.kind,o.r,o.age>1.1&&o.age<1.25):drawShape(o.kind,o.r,o.c);
     cx.restore();
   }
+  if(rec){cx.globalAlpha=1;drawMic(rec.x,rec.y,base*1.1*Math.min(1,.6+rec.age*2),rec.level,t)}
   for(const p of parts){cx.globalAlpha=1-p.age/p.life;circ(p.x,p.y,p.r,p.c)}
   cx.globalAlpha=1;
 }
@@ -317,6 +376,8 @@ cv.addEventListener('pointerdown',e=>{
   for(let i=items.length-1;i>=0;i--){const o=items[i];
     if(ANIMALS.includes(o.kind)&&o.life-o.age>.3&&Math.hypot(o.x-e.clientX,o.y-e.clientY)<o.r*1.15){
       o.hop=0;o.shake=o.age;o.life=Math.max(o.life,o.age+2.6);VOICE[o.kind]();burst(o.x,o.y-o.r*.6,reduce?3:6,'#ffffff');return}}
+  if(micB&&!rec&&Math.hypot(micB.x-e.clientX,micB.y-e.clientY)<micB.r*1.3){const m=micB;micB=null;micT=rnd(12,20);startRec(m.x,m.y);return}
+  if(rec)return;
   const b=bubbles.findIndex(b=>Math.hypot(b.x-e.clientX,b.y-e.clientY)<b.r*1.3);
   if(b>=0){const B=bubbles.splice(b,1)[0];popSound();burst(B.x,B.y,reduce?6:14,'#dff3ff');setTimeout(()=>spawn(B.x,B.y,pick(ANIMALS)),120);return}
   spawn(e.clientX,e.clientY);
@@ -331,7 +392,7 @@ const up=e=>down.delete(e.pointerId);
 cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
 for(const ev of['touchstart','touchmove','touchend','gesturestart','gesturechange','dblclick','contextmenu'])
   document.addEventListener(ev,e=>{if(!e.target.closest('.card'))e.preventDefault()},{passive:false});
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&ac)ac.suspend().catch(()=>{})});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){micStop();if(ac)ac.suspend().catch(()=>{})}else if(mode==='play'){micInit()}});
 
 /* ---------- 大人用 ---------- */
 function paintSeg(){document.querySelectorAll('.seg').forEach(g=>g.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',S[g.dataset.k]===b.dataset.v)))}
@@ -345,17 +406,18 @@ function fs(on){try{const d=document,el=d.documentElement;
 let wl=null;
 async function wake(on){try{if(on&&!wl&&navigator.wakeLock){wl=await navigator.wakeLock.request('screen');wl.addEventListener('release',()=>wl=null)}else if(!on&&wl){await wl.release();wl=null}}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&mode==='play')wake(true)});
-function startPlay(reset){audioInit();fs(true);wake(true);if(reset){played=0;items=[];bubbles=[]}limit=+S.timer*60;calm=1;setVol();$('#start').hidden=true;$('#menu').hidden=true;setMode('play')}
+function startPlay(reset){audioInit();micInit();fs(true);wake(true);if(reset){played=0;items=[];bubbles=[]}limit=+S.timer*60;calm=1;setVol();$('#start').hidden=true;$('#menu').hidden=true;setMode('play')}
 $('#go').addEventListener('click',()=>startPlay(true));
 let menuT=0;
 function openMenu(){
+  if(rec)endRec(true);
   const prev=mode;setMode('menu');$('#menu').hidden=false;$('#menu').dataset.prev=prev;
   $('#remain').textContent=limit?(prev==='sleep'?'設定した時間が終わりました。':`残り 約${Math.max(1,Math.ceil((limit-played)/60))}分`):'時間の制限はありません。';
   $('#resume').hidden=prev==='sleep';clearTimeout(menuT);menuT=setTimeout(()=>closeMenu(),10000)}
 function closeMenu(){clearTimeout(menuT);$('#menu').hidden=true;setMode($('#menu').dataset.prev||'play');if(mode==='play'){calm=limit&&limit-played<60?calm:1;setVol()}}
 $('#resume').addEventListener('click',closeMenu);
 $('#restart').addEventListener('click',()=>{clearTimeout(menuT);startPlay(true)});
-$('#settings').addEventListener('click',()=>{clearTimeout(menuT);fs(false);wake(false);$('#menu').hidden=true;$('#start').hidden=false;items=[];setMode('attract');if(ac)ac.suspend().catch(()=>{})});
+$('#settings').addEventListener('click',()=>{clearTimeout(menuT);fs(false);wake(false);micStop();$('#menu').hidden=true;$('#start').hidden=false;items=[];setMode('attract');if(ac)ac.suspend().catch(()=>{})});
 document.querySelectorAll('.card').forEach(c=>c.addEventListener('pointerdown',()=>{if(!$('#menu').hidden){clearTimeout(menuT);menuT=setTimeout(closeMenu,10000)}}));
 const lock=$('#lock');let holdT=0;
 lock.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();lock.classList.add('hold');holdT=setTimeout(()=>{lock.classList.remove('hold');openMenu()},2500)});
