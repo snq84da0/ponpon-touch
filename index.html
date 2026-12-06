@@ -82,7 +82,7 @@ button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
     <div class="seg" data-k="mic">
       <button data-v="off">なし</button><button data-v="on">あり</button>
     </div>
-    <p class="note">ありにすると、ときどきマイクが浮かんできます。タップすると最長3秒だけ声を拾い、動物が少し高い声でまねして返します。声は端末の中だけで使い、保存も送信もしません。「あそぶ」を押したときにマイクの許可を聞かれます。</p>
+    <p class="note">ありにすると、ときどきマイクが浮かんできます。タップすると動物が「あー？」と話しかけてから最長6秒だけ耳をすまし、声が聞こえたら少し高い声でまねして返します。最初の数回は大人が声を出してお手本を見せてください。声は端末の中だけで使い、保存も送信もしません。「あそぶ」を押したときにマイクの許可を聞かれます。</p>
     <h2>あそぶ時間</h2>
     <div class="seg" data-k="timer">
       <button data-v="3">3分</button><button data-v="5">5分</button><button data-v="10">10分</button><button data-v="0">なし</button>
@@ -144,7 +144,7 @@ function audioInit(){
   if(ac.state!=='running')ac.resume().catch(()=>{});
   setVol();loadSamples();
 }
-function setVol(){if(master)master.gain.setTargetAtTime(VOL[S.vol]*calm*(rec?0:1),ac.currentTime,rec?.02:.3)}
+function setVol(){const m=rec&&rec.phase==='listen';if(master)master.gain.setTargetAtTime(VOL[S.vol]*calm*(m?0:1),ac.currentTime,m?.02:.3)}
 function tone(pts,{type='sine',dur=.5,peak=.5,vib=0,vibHz=0,delay=0}={}){
   if(!ac||VOL[S.vol]===0||voices>10)return;
   const t=ac.currentTime+delay,o=ac.createOscillator(),g=ac.createGain();
@@ -221,35 +221,55 @@ async function micInit(){
   catch(e){micStream=null;micSrc=null;try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(_){}}
 }
 function micStop(){if(rec)endRec(true);micB=null;try{micSrc&&micSrc.disconnect()}catch(e){}micStream&&micStream.getTracks().forEach(t=>t.stop());micStream=micSrc=null}
+/* 流れ: タップ → 動物が「あー？」「ばぁ！」と話しかける → 耳をすまして最長6秒待つ → まねして返す。声がなければいつもの鳴き声で返す */
+const LISTEN_SEC=6;
+function micSpot(){return{ax:W/2,ay:H*.38,mx:W/2,my:Math.min(H-base,H*.38+base*2.3)}}
+function talkTo(o){
+  const f=[[250,245,390],[300,340,270]][Math.random()<.5?0:1],d=f[2]>f[0]?.65:.45;
+  voc({f0:f,form:[800,820,760],q:5,dur:d,peak:1.6});voc({f0:f,form:[1250,1250,1400],q:6,dur:d,peak:.8});
+  o.talkUntil=performance.now()/1000+d;o.hop=0;
+}
 function startRec(x,y){
   if(!micSrc||rec)return;
-  const sr=ac.sampleRate,proc=ac.createScriptProcessor(2048,1,1),z=ac.createGain();z.gain.value=0;
-  rec={x,y,age:0,bufs:[],len:0,voiced:false,silence:0,level:0,proc,z,sr};setVol();
-  proc.onaudioprocess=e=>{if(!rec)return;const d=e.inputBuffer.getChannelData(0),c=new Float32Array(d);
+  const P=micSpot(),k=pick(ANIMALS);
+  items.push({kind:k,x:P.ax,y:P.ay,r:base*1.2,c:null,age:0,life:99,rot:0,vr:0,vy:0});const o=items[items.length-1];
+  burst(P.ax,P.ay,reduce?4:10,'#ffffff');
+  rec={phase:'prompt',x,y,o,age:0,bufs:[],len:0,voiced:false,silence:0,level:0,sr:ac.sampleRate};
+  setTimeout(()=>talkTo(o),450);
+  setTimeout(beginListen,1450);
+}
+function beginListen(){
+  if(!rec||rec.phase!=='prompt')return;
+  const sr=rec.sr,proc=ac.createScriptProcessor(2048,1,1),z=ac.createGain();z.gain.value=0;
+  Object.assign(rec,{phase:'listen',proc,z,age:0});rec.o.listen=true;setVol();
+  proc.onaudioprocess=e=>{if(!rec||rec.phase!=='listen')return;const d=e.inputBuffer.getChannelData(0),c=new Float32Array(d);
     let q=0;for(const v of c)q+=v*v;const rms=Math.sqrt(q/c.length);rec.level=rms;rec.bufs.push(c);rec.len+=c.length;
-    if(rms>.02){rec.voiced=true;rec.silence=0}else if(rec.voiced)rec.silence+=c.length/sr;
-    if(rec.len>sr*3||(rec.voiced&&rec.silence>.8))setTimeout(()=>endRec(false),0)};
+    if(rms>.02){if(!rec.voiced)rec.voiceAt=rec.len;rec.voiced=true;rec.silence=0}else if(rec.voiced)rec.silence+=c.length/sr;
+    if((!rec.voiced&&rec.len>sr*LISTEN_SEC)||(rec.voiced&&(rec.silence>.8||rec.len-rec.voiceAt>sr*3)))setTimeout(()=>endRec(false),0)};
   micSrc.connect(proc);proc.connect(z);z.connect(ac.destination);
 }
 function endRec(cancel){
-  if(!rec)return;const r=rec;rec=null;
-  try{micSrc&&micSrc.disconnect(r.proc);r.proc.disconnect();r.z.disconnect()}catch(e){}
-  r.proc.onaudioprocess=null;setVol();
-  if(cancel)return;
-  if(!r.voiced){tone([392,523.3],{dur:.35,peak:.25});const o=spawnQuiet(r.x,r.y);o.shake=o.age;return}
+  if(!rec)return;const r=rec;rec=null;const o=r.o;o.listen=false;
+  if(r.proc){try{micSrc&&micSrc.disconnect(r.proc);r.proc.disconnect();r.z.disconnect()}catch(e){}r.proc.onaudioprocess=null}
+  setVol();
+  if(cancel){o.life=o.age+.3;return}
+  if(!r.voiced){setTimeout(()=>{VOICE[o.kind]();o.hop=0;o.shake=o.age},150);o.life=o.age+2.8;burst(o.x,o.y-o.r*.6,reduce?3:6,'#ffffff');return}
   const all=new Float32Array(r.len);let off=0;for(const b of r.bufs){all.set(b,off);off+=b.length}
   const th=.02,win=512;let a=0,z=all.length;
   const loud=i=>{let q=0;for(let j=i;j<Math.min(all.length,i+win);j++)q+=all[j]*all[j];return Math.sqrt(q/win)>th};
   while(a<z&&!loud(a))a+=win;while(z>a&&!loud(Math.max(0,z-win)))z-=win;
   a=Math.max(0,a-r.sr*.05|0);z=Math.min(all.length,z+(r.sr*.1|0));
   const seg=all.subarray(a,z);let pk=0;for(const v of seg)pk=Math.max(pk,Math.abs(v));
-  const buf=ac.createBuffer(1,seg.length,r.sr),ch=buf.getChannelData(0),gn=pk>0?.8/pk:1;
+  const buf=ac.createBuffer(1,Math.max(1,seg.length),r.sr),ch=buf.getChannelData(0),gn=pk>0?.8/pk:1;
   for(let i=0;i<seg.length;i++)ch[i]=seg[i]*gn;
-  const o=spawnQuiet(r.x,r.y),rate=1.45;
+  const rate=1.45;o.life=o.age+3;
   setTimeout(()=>{const src=ac.createBufferSource(),g=ac.createGain();src.buffer=buf;src.playbackRate.value=rate;g.gain.value=2.2;src.connect(g);g.connect(master);src.start();
-    const d=buf.duration/rate;o.talkUntil=performance.now()/1000+d;o.life=Math.max(o.life,o.age+d+1.5)},350);
+    const d=buf.duration/rate;o.talkUntil=performance.now()/1000+d;o.life=Math.max(o.life,o.age+d+1.5);burst(o.x,o.y-o.r*.6,reduce?3:8,'#fff8d6')},300);
 }
-function spawnQuiet(x,y){const k=pick(ANIMALS);items.push({kind:k,x,y,r:base*1.15,c:null,age:0,life:3,rot:0,vr:0,vy:-6});burst(x,y,reduce?4:10,'#ffffff');return items[items.length-1]}
+function drawEars(o,t){
+  const x=o.x+o.r*1.15,y=o.y-o.r*.15;cx.save();cx.strokeStyle='#fff8d6';cx.lineCap='round';cx.lineWidth=Math.max(3,o.r*.06);
+  for(let i=0;i<3;i++){cx.globalAlpha=.25+.6*Math.max(0,Math.sin(t*5-i*.9));cx.beginPath();cx.arc(x,y,o.r*(.18+i*.17),-.7,.7);cx.stroke()}
+  cx.restore()}
 function drawMic(x,y,r,level,t){
   cx.save();cx.translate(x,y);
   if(level!=null){const rr=r*(1.15+Math.min(.6,level*10));cx.globalAlpha=.35;circ(0,0,rr,'#ff7a6b');cx.globalAlpha=1;
@@ -335,7 +355,7 @@ function step(dt,t){
   bubbles=bubbles.filter(b=>(b.y-=dt*rnd(38,46),b.ph+=dt,b.x+=Math.sin(b.ph*1.3)*dt*25,b.y>-b.r));
   if(mode==='play'&&micSrc&&!rec){if(!micB){micT-=dt;if(micT<=0){const r=base*.9;micB={x:rnd(r,W-r),y:H+r,r,ph:0}}}
     else{micB.y-=dt*32;micB.ph+=dt;micB.x+=Math.sin(micB.ph*1.1)*dt*20;if(micB.y<-micB.r){micB=null;micT=rnd(8,14)}}}
-  if(rec){rec.age+=dt;const f=Math.min(1,dt*4);rec.x+=(W/2-rec.x)*f;rec.y+=(H*.45-rec.y)*f}
+  if(rec){rec.age+=dt;const P=micSpot(),f=Math.min(1,dt*4);rec.x+=(P.mx-rec.x)*f;rec.y+=(P.my-rec.y)*f}
 }
 function ease(t){const c=1.6;return 1+(c+1)*Math.pow(t-1,3)+c*Math.pow(t-1,2)}
 function render(t){
@@ -349,7 +369,8 @@ function render(t){
   for(const o of items){
     let k=o.age<.4?ease(o.age/.4):1+.04*Math.sin(o.age*6),rot=o.rot;
     if(ANIMALS.includes(o.kind)){
-      if(bp>=0)rot+=.18*Math.sin(bp*Math.PI);
+      if(o.listen)rot+=.22+.06*Math.sin(t*14)*(Math.sin(t*2.3)>.3?1:0);
+      else if(bp>=0)rot+=.18*Math.sin(bp*Math.PI);
       else{const s0=o.shake??.45;const a=o.age-s0;if(a>0&&a<1.2)rot+=.3*Math.sin(a*Math.PI*2*2.2)*(1-a/1.2)}
     }
     k*=1+.06*pulse;if(o.talkUntil&&t<o.talkUntil)k*=1+.07*Math.abs(Math.sin(t*16));
@@ -359,7 +380,7 @@ function render(t){
     ANIMALS.includes(o.kind)?drawAnimal(o.kind,o.r,o.age>1.1&&o.age<1.25):drawShape(o.kind,o.r,o.c);
     cx.restore();
   }
-  if(rec){cx.globalAlpha=1;drawMic(rec.x,rec.y,base*1.1*Math.min(1,.6+rec.age*2),rec.level,t)}
+  if(rec){cx.globalAlpha=1;drawMic(rec.x,rec.y,base*.8,rec.phase==='listen'?rec.level:null,t);if(rec.phase==='listen')drawEars(rec.o,t)}
   for(const p of parts){cx.globalAlpha=1-p.age/p.life;circ(p.x,p.y,p.r,p.c)}
   cx.globalAlpha=1;
 }
